@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +24,7 @@ use crate::engine::{
 };
 use crate::update;
 use crate::win;
+use crate::tray;
 
 // ───────────────────────── 瑞士极简浅色色板 ─────────────────────────
 
@@ -120,6 +122,13 @@ enum UpdateState {
 
 pub fn run(engine: EngineHandle, title: &'static str, demo: bool) {
     let EngineHandle { tx, snapshot, ack } = engine;
+    let exit_requested = Arc::new(AtomicBool::new(false));
+    tray::start(
+        snapshot.clone(),
+        exit_requested.clone(),
+        title.to_string(),
+    );
+    let exit_for_window = exit_requested.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| {
@@ -157,7 +166,18 @@ pub fn run(engine: EngineHandle, title: &'static str, demo: bool) {
                 }),
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|cx| FanApp::new(snapshot, tx, cx, demo)),
+            move |window, cx| {
+                let exit_flag = exit_for_window.clone();
+                window.on_window_should_close(cx, move |window, _cx| {
+                    if exit_flag.load(Ordering::SeqCst) {
+                        true
+                    } else {
+                        window.minimize_window();
+                        false
+                    }
+                });
+                cx.new(|cx| FanApp::new(snapshot, tx, cx, demo, title))
+            },
         )
         .detach_and_log_err(cx);
 
@@ -181,6 +201,8 @@ struct FanApp {
     autostart: bool,
     autostart_error: Option<String>,
     update: UpdateState,
+    window_title: &'static str,
+    was_minimized: bool,
     tnum: FontFeatures,
 }
 
@@ -190,6 +212,7 @@ impl FanApp {
         tx: Sender<Command>,
         cx: &mut Context<Self>,
         demo: bool,
+        window_title: &'static str,
     ) -> Self {
         let snap = snapshot
             .lock()
@@ -202,11 +225,17 @@ impl FanApp {
                 .timer(Duration::from_millis(200))
                 .await;
             let updated = this.update(cx, |this, cx| {
+                let minimized = win::is_window_minimized(this.window_title);
+                let became_visible = !minimized && this.was_minimized;
+                this.was_minimized = minimized;
+                if minimized {
+                    return;
+                }
                 let Ok(fresh) = this.snapshot.lock().map(|g| g.clone()) else {
                     return;
                 };
-                let changed = fresh != this.snap;
-                if changed {
+                let mut changed = fresh != this.snap || became_visible;
+                if fresh != this.snap {
                     this.snap = fresh;
                 }
                 if let Some(pm) = this.pending_mode {
@@ -214,6 +243,7 @@ impl FanApp {
                         this.pending_mode = None;
                     } else {
                         this.snap.mode = pm;
+                        changed = true;
                     }
                 }
                 if let Some(v) = this.pending_auto_update {
@@ -221,6 +251,7 @@ impl FanApp {
                         this.pending_auto_update = None;
                     } else {
                         this.snap.auto_check_update = v;
+                        changed = true;
                     }
                 }
                 if let Some(t) = this.local_target {
@@ -240,6 +271,7 @@ impl FanApp {
         .detach();
 
         let autostart = if demo { false } else { win::is_autostart_enabled() };
+        let was_minimized = win::is_window_minimized(window_title);
         let mut app = FanApp {
             snapshot,
             tx,
@@ -254,6 +286,8 @@ impl FanApp {
             autostart,
             autostart_error: None,
             update: UpdateState::Idle,
+            window_title,
+            was_minimized,
             tnum: tabular_nums(),
         };
         if app.snap.auto_check_update && !demo {
@@ -345,7 +379,9 @@ impl FanApp {
                     }
                     Err(e) => UpdateState::Failed(e),
                 };
-                cx.notify();
+                if !win::is_window_minimized(this.window_title) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1922,6 +1958,32 @@ impl Render for FanApp {
                                     ),
                             )
                             .child(action_btn),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("btn-quit")
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(MUTED))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(MAX_TINT)).text_color(rgb(MAX_MAIN)))
+                                    .child("退出程序")
+                                    .on_click(cx.listener(
+                                        |_this, _: &ClickEvent, window, _cx| {
+                                            window.remove_window();
+                                        },
+                                    )),
+                            ),
                     ),
             );
 

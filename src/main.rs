@@ -4,6 +4,7 @@ mod config;
 mod engine;
 mod log;
 mod probe;
+mod tray;
 mod ui;
 mod update;
 mod win;

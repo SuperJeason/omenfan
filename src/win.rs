@@ -13,8 +13,8 @@ use windows::Win32::Security::{
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_OK, SW_SHOWNORMAL,
-    SW_SHOW,
+    FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_OK,
+    SW_RESTORE, SW_SHOWNORMAL,
 };
 
 /// 当前进程是否带着提升后的管理员令牌。
@@ -157,6 +157,17 @@ fn schtasks_error(output: &std::process::Output) -> String {
     stdout.trim().lines().last().unwrap_or("").to_string()
 }
 
+/// 主窗口当前是否处于最小化状态。
+pub fn is_window_minimized(title: &str) -> bool {
+    let title = HSTRING::from(title);
+    unsafe {
+        match FindWindowW(PCWSTR::null(), &title) {
+            Ok(hwnd) => IsIconic(hwnd).as_bool(),
+            Err(_) => false,
+        }
+    }
+}
+
 pub fn error_box(title: &str, text: &str) {
     let text = HSTRING::from(text);
     let title = HSTRING::from(title);
@@ -182,7 +193,7 @@ pub fn acquire_single_instance(title: &str, demo: bool) -> Option<SingleInstance
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     let title = HSTRING::from(title);
                     if let Ok(hwnd) = FindWindowW(PCWSTR::null(), &title) {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
                         let _ = SetForegroundWindow(hwnd);
                     }
                     let _ = CloseHandle(handle);
