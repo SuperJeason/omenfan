@@ -67,6 +67,7 @@ pub struct Snapshot {
     pub fan1_history: Vec<u8>,
     /// 近期热区温度历史
     pub temp_history: Vec<f32>,
+    pub auto_check_update: bool,
     pub notice: String,
 }
 
@@ -87,6 +88,7 @@ impl Snapshot {
             duty_history: Vec::new(),
             fan1_history: Vec::new(),
             temp_history: Vec::new(),
+            auto_check_update: true,
             notice: String::new(),
         }
     }
@@ -100,6 +102,7 @@ impl Snapshot {
 pub enum Command {
     Auto,
     Manual(i32),
+    SetAutoCheckUpdate(bool),
     Quit,
 }
 
@@ -116,6 +119,7 @@ pub fn spawn(demo: bool) -> EngineHandle {
     if let Some(cfg) = saved {
         initial.mode = cfg.mode;
         initial.last_manual = cfg.manual;
+        initial.auto_check_update = cfg.auto_check_update;
     }
     let snapshot = Arc::new(Mutex::new(initial));
     let (ack_tx, ack_rx) = mpsc::channel();
@@ -182,6 +186,7 @@ struct Worker {
     duty_history: Vec<u8>,
     fan1_history: Vec<u8>,
     temp_history: Vec<f32>,
+    auto_check_update: bool,
     software_owned: bool,
     last_seen: i32,
     reasserts: u32,
@@ -195,10 +200,12 @@ struct Worker {
 impl Worker {
     fn new(snap: Arc<Mutex<Snapshot>>, saved: Option<config::SavedConfig>) -> Worker {
         let past = Instant::now() - Duration::from_secs(1);
-        let (mode, last_manual, restore_manual) = match saved {
-            Some(cfg) if cfg.mode == Mode::Manual => (Mode::Manual, cfg.manual, Some(cfg.manual)),
-            Some(cfg) => (cfg.mode, cfg.manual, None),
-            None => (Mode::Auto, 40, None),
+        let (mode, last_manual, restore_manual, auto_check_update) = match saved {
+            Some(cfg) if cfg.mode == Mode::Manual => {
+                (Mode::Manual, cfg.manual, Some(cfg.manual), cfg.auto_check_update)
+            }
+            Some(cfg) => (cfg.mode, cfg.manual, None, cfg.auto_check_update),
+            None => (Mode::Auto, 40, None, true),
         };
         Worker {
             snap,
@@ -217,6 +224,7 @@ impl Worker {
             duty_history: Vec::with_capacity(HISTORY_CAP),
             fan1_history: Vec::with_capacity(HISTORY_CAP),
             temp_history: Vec::with_capacity(HISTORY_CAP),
+            auto_check_update,
             software_owned: false,
             last_seen: -1,
             reasserts: 0,
@@ -250,6 +258,7 @@ impl Worker {
             duty_history: self.duty_history.clone(),
             fan1_history: self.fan1_history.clone(),
             temp_history: self.temp_history.clone(),
+            auto_check_update: self.auto_check_update,
             notice: if Instant::now() < self.notice_until {
                 self.notice.clone()
             } else {
@@ -371,7 +380,7 @@ impl Worker {
         } else {
             log::line("引擎退出");
         }
-        config::save(self.mode, self.last_manual);
+        config::save(self.mode, self.last_manual, self.auto_check_update);
         self.publish();
     }
 
@@ -400,7 +409,7 @@ impl Worker {
                 }
                 self.mode = Mode::Auto;
                 self.pending_write = None;
-                config::save(self.mode, self.last_manual);
+                config::save(self.mode, self.last_manual, self.auto_check_update);
                 false
             }
 
@@ -421,7 +430,13 @@ impl Worker {
                     self.take_control();
                 }
                 self.pending_write = Some(pct);
-                config::save(self.mode, self.last_manual);
+                config::save(self.mode, self.last_manual, self.auto_check_update);
+                false
+            }
+
+            Command::SetAutoCheckUpdate(enabled) => {
+                self.auto_check_update = enabled;
+                config::save(self.mode, self.last_manual, self.auto_check_update);
                 false
             }
         }
@@ -577,6 +592,10 @@ impl Worker {
                     self.fan1 = (self.last_manual - 1).max(MIN_DUTY);
                     push_bounded(&mut self.duty_history, self.shown as u8, HISTORY_CAP);
                     push_bounded(&mut self.fan1_history, self.fan1 as u8, HISTORY_CAP);
+                    self.publish();
+                }
+                Ok(Command::SetAutoCheckUpdate(enabled)) => {
+                    self.auto_check_update = enabled;
                     self.publish();
                 }
                 Err(RecvTimeoutError::Timeout) => {}

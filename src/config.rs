@@ -9,6 +9,7 @@ use crate::engine::{clamp_pct, Mode};
 pub struct SavedConfig {
     pub mode: Mode,
     pub manual: i32,
+    pub auto_check_update: bool,
 }
 
 fn candidate_paths() -> Vec<PathBuf> {
@@ -36,9 +37,18 @@ pub fn load() -> Option<SavedConfig> {
     None
 }
 
+fn parse_bool(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
 fn parse(text: &str) -> Option<SavedConfig> {
     let mut mode = Mode::Auto;
     let mut manual: Option<i32> = None;
+    let mut auto_check_update = true;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -60,19 +70,27 @@ fn parse(text: &str) -> Option<SavedConfig> {
                     manual = Some(clamp_pct(n));
                 }
             }
+            "auto_check_update" => auto_check_update = parse_bool(value, auto_check_update),
             _ => {}
         }
     }
-    manual.map(|manual| SavedConfig { mode, manual })
+    manual.map(|manual| SavedConfig {
+        mode,
+        manual,
+        auto_check_update,
+    })
 }
 
-pub fn save(mode: Mode, manual: i32) -> bool {
+pub fn save(mode: Mode, manual: i32, auto_check_update: bool) -> bool {
     let manual = clamp_pct(manual);
     let mode_str = match mode {
         Mode::Manual => "manual",
         _ => "auto",
     };
-    let content = format!("mode={mode_str}\nmanual={manual}\n");
+    let content = format!(
+        "mode={mode_str}\nmanual={manual}\nauto_check_update={}\n",
+        if auto_check_update { 1 } else { 0 }
+    );
     for path in candidate_paths() {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);

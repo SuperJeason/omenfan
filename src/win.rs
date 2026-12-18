@@ -1,7 +1,9 @@
-//! Win32 小工具：管理员检查、UAC 重新拉起自己、单实例互斥。
+//! Win32 小工具：管理员检查、UAC 重新拉起自己、单实例互斥、自启动与打开链接。
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
@@ -55,6 +57,104 @@ pub fn relaunch_elevated() -> bool {
         )
     };
     res.0 as isize > 32
+}
+
+/// 用系统默认浏览器打开 URL。
+pub fn open_url(url: &str) -> bool {
+    let op = HSTRING::from("open");
+    let target = HSTRING::from(url);
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            &op,
+            &target,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    res.0 as isize > 32
+}
+
+const AUTOSTART_TASK: &str = "omenfan-autostart";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn schtasks() -> Command {
+    let mut cmd = Command::new("schtasks.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// 是否已设置登录自启动（任务计划程序最高权限任务）。
+pub fn is_autostart_enabled() -> bool {
+    schtasks()
+        .args(["/Query", "/TN", AUTOSTART_TASK])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// 开启/关闭登录自启动。开启时创建最高权限计划任务，登录后静默以管理员身份运行。
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败：{e}"))?;
+        let exe = exe.to_string_lossy();
+        let tr = format!("\"{exe}\"");
+        let output = schtasks()
+            .args([
+                "/Create",
+                "/F",
+                "/TN",
+                AUTOSTART_TASK,
+                "/TR",
+                &tr,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+            ])
+            .output()
+            .map_err(|e| format!("调用 schtasks 失败：{e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let detail = schtasks_error(&output);
+        Err(if detail.is_empty() {
+            "创建自启动任务失败".into()
+        } else {
+            format!("创建自启动任务失败：{detail}")
+        })
+    } else {
+        if !is_autostart_enabled() {
+            return Ok(());
+        }
+        let output = schtasks()
+            .args(["/Delete", "/F", "/TN", AUTOSTART_TASK])
+            .output()
+            .map_err(|e| format!("调用 schtasks 失败：{e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let detail = schtasks_error(&output);
+        Err(if detail.is_empty() {
+            "删除自启动任务失败".into()
+        } else {
+            format!("删除自启动任务失败：{detail}")
+        })
+    }
+}
+
+fn schtasks_error(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = stderr.trim();
+    if !text.is_empty() {
+        return text.lines().last().unwrap_or(text).to_string();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.trim().lines().last().unwrap_or("").to_string()
 }
 
 pub fn error_box(title: &str, text: &str) {

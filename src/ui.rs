@@ -21,6 +21,8 @@ use crate::engine::{
     clamp_pct, curve_for, Command, EngineHandle, Mode, Phase, Snapshot, AUTO_CURVE,
     EC_LOW_TEMP_CAP,
 };
+use crate::update;
+use crate::win;
 
 // ───────────────────────── 瑞士极简浅色色板 ─────────────────────────
 
@@ -107,7 +109,16 @@ fn tabular_nums() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-pub fn run(engine: EngineHandle, title: &'static str) {
+#[derive(Clone, PartialEq, Debug)]
+enum UpdateState {
+    Idle,
+    Checking,
+    Latest,
+    Available { version: String, url: String },
+    Failed(String),
+}
+
+pub fn run(engine: EngineHandle, title: &'static str, demo: bool) {
     let EngineHandle { tx, snapshot, ack } = engine;
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -146,7 +157,7 @@ pub fn run(engine: EngineHandle, title: &'static str) {
                 }),
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|cx| FanApp::new(snapshot, tx, cx)),
+            move |_window, cx| cx.new(|cx| FanApp::new(snapshot, tx, cx, demo)),
         )
         .detach_and_log_err(cx);
 
@@ -164,11 +175,22 @@ struct FanApp {
     local_target: Option<i32>,
     /// 刚切换的目标模式；等后台快照追上来再清掉，避免标签/窗口高度回跳
     pending_mode: Option<Mode>,
+    pending_auto_update: Option<bool>,
+    demo: bool,
+    settings_open: bool,
+    autostart: bool,
+    autostart_error: Option<String>,
+    update: UpdateState,
     tnum: FontFeatures,
 }
 
 impl FanApp {
-    fn new(snapshot: Arc<Mutex<Snapshot>>, tx: Sender<Command>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        snapshot: Arc<Mutex<Snapshot>>,
+        tx: Sender<Command>,
+        cx: &mut Context<Self>,
+        demo: bool,
+    ) -> Self {
         let snap = snapshot
             .lock()
             .map(|g| g.clone())
@@ -194,6 +216,13 @@ impl FanApp {
                         this.snap.mode = pm;
                     }
                 }
+                if let Some(v) = this.pending_auto_update {
+                    if this.snap.auto_check_update == v {
+                        this.pending_auto_update = None;
+                    } else {
+                        this.snap.auto_check_update = v;
+                    }
+                }
                 if let Some(t) = this.local_target {
                     let caught_up = this.snap.mode == Mode::Manual && this.snap.last_manual == t;
                     if caught_up || this.snap.mode != Mode::Manual {
@@ -210,7 +239,8 @@ impl FanApp {
         })
         .detach();
 
-        FanApp {
+        let autostart = if demo { false } else { win::is_autostart_enabled() };
+        let mut app = FanApp {
             snapshot,
             tx,
             snap,
@@ -218,8 +248,18 @@ impl FanApp {
             dragging: false,
             local_target: None,
             pending_mode: None,
+            pending_auto_update: None,
+            demo,
+            settings_open: false,
+            autostart,
+            autostart_error: None,
+            update: UpdateState::Idle,
             tnum: tabular_nums(),
+        };
+        if app.snap.auto_check_update && !demo {
+            app.start_update_check(cx);
         }
+        app
     }
 
     fn slider_value(&self) -> i32 {
@@ -278,6 +318,69 @@ impl FanApp {
         self.pending_mode = Some(mode);
         window.resize(size(px(WINDOW_W), px(window_height(mode))));
         cx.notify();
+    }
+
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdateState::Checking) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { update::check_latest() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = match result {
+                    Ok(release) => {
+                        if update::is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
+                            UpdateState::Available {
+                                version: release.version,
+                                url: release.url,
+                            }
+                        } else {
+                            UpdateState::Latest
+                        }
+                    }
+                    Err(e) => UpdateState::Failed(e),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let next = !self.autostart;
+        if self.demo {
+            self.autostart = next;
+            self.autostart_error = None;
+        } else {
+            match win::set_autostart(next) {
+                Ok(()) => {
+                    self.autostart = next;
+                    self.autostart_error = None;
+                }
+                Err(e) => {
+                    self.autostart = win::is_autostart_enabled();
+                    self.autostart_error = Some(e);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_auto_update(&mut self, cx: &mut Context<Self>) {
+        let next = !self.snap.auto_check_update;
+        self.snap.auto_check_update = next;
+        self.pending_auto_update = Some(next);
+        let _ = self.tx.send(Command::SetAutoCheckUpdate(next));
+        if next && !self.demo && matches!(self.update, UpdateState::Idle | UpdateState::Failed(_)) {
+            self.start_update_check(cx);
+        } else {
+            cx.notify();
+        }
     }
 }
 
@@ -689,6 +792,43 @@ fn fan_meter_row(
                         .bg(rgb(bar_color)),
                 ),
         )
+}
+
+fn setting_row(
+    title: &'static str,
+    subtitle: &'static str,
+    switch: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(INK))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .text_color(rgb(FAINT))
+                        .child(subtitle),
+                ),
+        )
+        .child(switch)
 }
 
 impl Render for FanApp {
@@ -1441,20 +1581,55 @@ impl Render for FanApp {
                     ),
             );
 
-        // ── 6. 底部紧凑状态栏（有异常/提示时原地切换为警示条，不顶破固定窗高） ──
+        // ── 6. 底部紧凑状态栏 + 设置入口 ──
         let alert: Option<String> = match &self.snap.phase {
             Phase::Failed(msg) => Some(msg.clone()),
             _ if !self.snap.notice.is_empty() => Some(self.snap.notice.clone()),
             _ => None,
         };
 
-        let footer = if let Some(msg) = alert {
+        let update_available = matches!(self.update, UpdateState::Available { .. });
+
+        let settings_btn = div()
+            .id("btn-settings")
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if self.settings_open { INK } else { MUTED }))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(WELL)).text_color(rgb(INK)))
+            .when(update_available, |el| {
+                el.child(div().size(px(5.)).rounded_full().bg(rgb(AUTO_MAIN)))
+            })
+            .child(if update_available { "设置 · 新版本" } else { "设置" })
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.settings_open = !this.settings_open;
+                if this.settings_open
+                    && this.snap.auto_check_update
+                    && !this.demo
+                    && matches!(this.update, UpdateState::Idle)
+                {
+                    this.start_update_check(cx);
+                } else {
+                    cx.notify();
+                }
+            }));
+
+        let footer_left = if let Some(msg) = alert {
             div()
                 .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(6.))
                 .px(px(10.))
                 .py(px(6.))
                 .rounded_lg()
@@ -1463,27 +1638,20 @@ impl Render for FanApp {
                 .border_color(rgb(MAX_BORDER))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(MAX_MAIN)),
+                )
+                .child(
+                    div()
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(rgb(MAX_MAIN)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
-                                .text_color(rgb(MAX_MAIN))
-                                .truncate()
-                                .child(msg),
-                        ),
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .text_color(rgb(MAX_MAIN))
+                        .truncate()
+                        .child(msg),
                 )
         } else {
             let hint = match self.snap.mode {
@@ -1496,33 +1664,297 @@ impl Render for FanApp {
                 .text_size(px(10.5))
                 .line_height(px(14.))
                 .text_color(rgb(FAINT))
+                .truncate()
                 .child(hint)
         };
 
+        let footer = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(footer_left))
+            .child(settings_btn);
+
+        // ── 7. 设置弹窗（自启动 / 自动检查更新 / 版本信息） ──
+        let current_version = env!("CARGO_PKG_VERSION");
+        let (status_text, status_color) = match &self.update {
+            UpdateState::Idle => ("尚未检查更新".to_string(), MUTED),
+            UpdateState::Checking => ("正在检查更新…".to_string(), MUTED),
+            UpdateState::Latest => (format!("已是最新版本 v{current_version}"), MUTED),
+            UpdateState::Available { version, .. } => (format!("发现新版本 {version}"), AUTO_MAIN),
+            UpdateState::Failed(e) => (format!("检查失败：{e}"), MAX_MAIN),
+        };
+        let action_is_open = matches!(self.update, UpdateState::Available { .. });
+        let action_url = match &self.update {
+            UpdateState::Available { url, .. } => Some(url.clone()),
+            _ => None,
+        };
+        let action_label = match &self.update {
+            UpdateState::Checking => "检查中…",
+            UpdateState::Available { .. } => "前往下载",
+            UpdateState::Latest => "重新检查",
+            UpdateState::Failed(_) => "重试",
+            UpdateState::Idle => "检查更新",
+        };
+        let action_enabled = !matches!(self.update, UpdateState::Checking);
+
+        let autostart_switch = div()
+            .id("toggle-autostart")
+            .relative()
+            .w(px(38.))
+            .h(px(22.))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgb(if self.autostart { AUTO_MAIN } else { 0xD5D2CA }))
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(if self.autostart { 19. } else { 3. }))
+                    .size(px(16.))
+                    .rounded_full()
+                    .bg(rgb(SURFACE))
+                    .shadow_xs(),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.toggle_autostart(cx);
+            }));
+
+        let update_switch = div()
+            .id("toggle-auto-update")
+            .relative()
+            .w(px(38.))
+            .h(px(22.))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgb(if self.snap.auto_check_update { AUTO_MAIN } else { 0xD5D2CA }))
+            .cursor_pointer()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(if self.snap.auto_check_update { 19. } else { 3. }))
+                    .size(px(16.))
+                    .rounded_full()
+                    .bg(rgb(SURFACE))
+                    .shadow_xs(),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.toggle_auto_update(cx);
+            }));
+
+        let mut action_btn = div()
+            .id("btn-update-action")
+            .flex_shrink_0()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .text_size(px(11.5))
+            .line_height(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .bg(rgb(if action_is_open { AUTO_MAIN } else { SURFACE }))
+            .border_1()
+            .border_color(rgb(if action_is_open { AUTO_MAIN } else { BORDER_STRONG }))
+            .text_color(rgb(if action_is_open { SURFACE } else { INK_SOFT }))
+            .child(action_label);
+        if action_enabled {
+            action_btn = action_btn
+                .cursor_pointer()
+                .hover(move |s| {
+                    if action_is_open {
+                        s.bg(rgb(0x174EA6))
+                    } else {
+                        s.bg(rgb(BG))
+                    }
+                })
+                .active(|s| s.opacity(0.9))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    if let Some(url) = action_url.clone() {
+                        win::open_url(&url);
+                        this.settings_open = false;
+                    } else {
+                        this.start_update_check(cx);
+                    }
+                    cx.notify();
+                }));
+        } else {
+            action_btn = action_btn.opacity(0.6);
+        }
+
+        let autostart_error = self.autostart_error.clone();
+
+        let settings_modal = div()
+            .id("settings-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x16161880))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _window, cx| {
+                    this.settings_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("settings-card")
+                    .w(px(368.))
+                    .bg(rgb(SURFACE))
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(BORDER_STRONG))
+                    .shadow_lg()
+                    .px(px(18.))
+                    .pt(px(15.))
+                    .pb(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(13.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .line_height(px(19.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK))
+                                    .child("设置"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-settings-done")
+                                    .px(px(9.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .text_size(px(11.5))
+                                    .line_height(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(MUTED))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(WELL)).text_color(rgb(INK)))
+                                    .child("完成")
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _window, cx| {
+                                            this.settings_open = false;
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(setting_row(
+                        "自启动",
+                        "登录 Windows 后自动启动",
+                        autostart_switch,
+                    ))
+                    .when_some(autostart_error, |el, err| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.5))
+                                .line_height(px(14.))
+                                .text_color(rgb(MAX_MAIN))
+                                .child(err),
+                        )
+                    })
+                    .child(div().w_full().h(px(1.)).bg(rgb(GRID_LINE)))
+                    .child(setting_row(
+                        "自动检查更新",
+                        "启动时检查 GitHub 最新版本",
+                        update_switch,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .px(px(11.))
+                            .py(px(10.))
+                            .rounded_lg()
+                            .bg(rgb(BG))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_family(NUM_FONT)
+                                            .font_features(tnum.clone())
+                                            .text_size(px(12.))
+                                            .line_height(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(INK))
+                                            .child(format!("当前版本 v{current_version}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .line_height(px(14.))
+                                            .text_color(rgb(status_color))
+                                            .truncate()
+                                            .child(status_text),
+                                    ),
+                            )
+                            .child(action_btn),
+                    ),
+            );
+
         div()
             .size_full()
+            .relative()
             .bg(rgb(BG))
             .font_family(CJK_FONT)
             .text_size(px(13.))
             .text_color(rgb(INK))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .px(px(20.))
-            .pt(px(16.))
-            .pb(px(14.))
             .child(
                 div()
-                    .w_full()
+                    .size_full()
                     .flex()
                     .flex_col()
-                    .gap(px(11.))
-                    .child(hero)
-                    .child(mode_bar)
-                    .when(show_slider, |el| el.child(slider_card))
-                    .child(fans_card)
-                    .child(curve_card),
+                    .justify_between()
+                    .px(px(20.))
+                    .pt(px(16.))
+                    .pb(px(14.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(11.))
+                            .child(hero)
+                            .child(mode_bar)
+                            .when(show_slider, |el| el.child(slider_card))
+                            .child(fans_card)
+                            .child(curve_card),
+                    )
+                    .child(footer),
             )
-            .child(footer)
+            .when(self.settings_open, |el| el.child(settings_modal))
     }
 }

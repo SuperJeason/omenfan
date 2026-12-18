@@ -5,6 +5,7 @@ mod engine;
 mod log;
 mod probe;
 mod ui;
+mod update;
 mod win;
 mod wmi;
 
@@ -45,5 +46,5 @@ fn main() {
         None => process::exit(0),
     };
 
-    ui::run(engine::spawn(demo), WINDOW_TITLE);
+    ui::run(engine::spawn(demo), WINDOW_TITLE, demo);
 }
