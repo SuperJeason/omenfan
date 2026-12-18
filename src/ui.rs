@@ -168,11 +168,11 @@ pub fn run(engine: EngineHandle, title: &'static str, demo: bool) {
             },
             move |window, cx| {
                 let exit_flag = exit_for_window.clone();
-                window.on_window_should_close(cx, move |window, _cx| {
+                window.on_window_should_close(cx, move |_window, _cx| {
                     if exit_flag.load(Ordering::SeqCst) {
                         true
                     } else {
-                        window.minimize_window();
+                        win::hide_window(title);
                         false
                     }
                 });
@@ -225,7 +225,7 @@ impl FanApp {
                 .timer(Duration::from_millis(200))
                 .await;
             let updated = this.update(cx, |this, cx| {
-                let minimized = win::is_window_minimized(this.window_title);
+                let minimized = win::is_window_hidden_or_minimized(this.window_title);
                 let became_visible = !minimized && this.was_minimized;
                 this.was_minimized = minimized;
                 if minimized {
@@ -271,7 +271,7 @@ impl FanApp {
         .detach();
 
         let autostart = if demo { false } else { win::is_autostart_enabled() };
-        let was_minimized = win::is_window_minimized(window_title);
+        let was_minimized = win::is_window_hidden_or_minimized(window_title);
         let mut app = FanApp {
             snapshot,
             tx,
@@ -379,7 +379,7 @@ impl FanApp {
                     }
                     Err(e) => UpdateState::Failed(e),
                 };
-                if !win::is_window_minimized(this.window_title) {
+                if !win::is_window_hidden_or_minimized(this.window_title) {
                     cx.notify();
                 }
             });

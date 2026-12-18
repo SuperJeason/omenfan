@@ -13,8 +13,8 @@ use windows::Win32::Security::{
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_OK,
-    SW_RESTORE, SW_SHOWNORMAL,
+    FindWindowW, IsIconic, IsWindowVisible, MessageBoxW, SetForegroundWindow, ShowWindow,
+    MB_ICONERROR, MB_OK, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
 };
 
 /// 当前进程是否带着提升后的管理员令牌。
@@ -157,12 +157,23 @@ fn schtasks_error(output: &std::process::Output) -> String {
     stdout.trim().lines().last().unwrap_or("").to_string()
 }
 
-/// 主窗口当前是否处于最小化状态。
-pub fn is_window_minimized(title: &str) -> bool {
+/// 主窗口当前是否隐藏或处于最小化状态。
+pub fn is_window_hidden_or_minimized(title: &str) -> bool {
     let title = HSTRING::from(title);
     unsafe {
         match FindWindowW(PCWSTR::null(), &title) {
-            Ok(hwnd) => IsIconic(hwnd).as_bool(),
+            Ok(hwnd) => !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// 将主窗口隐藏到系统托盘（从任务栏移除，仅保留托盘图标）。
+pub fn hide_window(title: &str) -> bool {
+    let title = HSTRING::from(title);
+    unsafe {
+        match FindWindowW(PCWSTR::null(), &title) {
+            Ok(hwnd) => ShowWindow(hwnd, SW_HIDE).as_bool(),
             Err(_) => false,
         }
     }
